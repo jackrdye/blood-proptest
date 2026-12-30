@@ -1,10 +1,31 @@
-# `blood-proptest`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-proptest — Property-based testing, Zeller ddmin shrinking & stateful model checking" width="100%" />
+  </picture>
+</div>
 
-**A pure, deterministic, zero-capability (`caps: []`), zero-float Property-Based Testing, Zeller `ddmin` Shrinking, and Stateful Model-Checking library for [Blood](https://github.com/anomalyco/blood), complementing `blood test --fuzz`.**
+<p align="center">
+  <strong>Property-based testing, Zeller ddmin shrinking &amp; stateful model checking.</strong>
+</p>
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended for security-critical or cryptographic randomness.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-none%20%5B%5D-dc2626?style=flat-square" alt="caps: []" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-100.00%25-238636?style=flat-square" alt="Mutation kill rate 100.00%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
 
-Declares **`caps: []`** in `package.blood` with zero production `needs { ... }` host services — giving Blood developers composable edge-biased generators, O(log N) scalar binary shrinking, Zeller delta-debugging (`ddmin`) sequence shrinking, differential oracle testing, and QuickCheck/PropTest-style stateful command-sequence model checking that also bridges `blood test --fuzz` via `Prng.from_tape(mut t)`.
+<p align="center">
+  <a href="#worked-demo-shrinking-a-50-op-stateful-failure-down-to-3-ops">Demo</a> ·
+  <a href="#install">Quickstart</a> ·
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="https://github.com/jackrdye?tab=repositories">All Blood Tools</a>
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Worked Demo: Shrinking a 50-Op Stateful Failure Down to 3 Ops
 
