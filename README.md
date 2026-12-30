@@ -1,44 +1,14 @@
 # `blood-proptest`
 
+**A pure, deterministic, zero-capability (`caps: []`), zero-float Property-Based Testing, Zeller `ddmin` Shrinking, and Stateful Model-Checking library for [Blood](https://github.com/anomalyco/blood), complementing `blood test --fuzz`.**
+
 > **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for security-critical or cryptographic randomness.
 
-**`blood-proptest`** is a pure, deterministic, zero-capability (`caps: []`), zero-float **Property-Based Testing, Deterministic Shrinking & Stateful Model-Checking Library** written in [Blood](https://github.com/anomalyco/blood), complementing `blood test --fuzz`.
+Declares **`caps: []`** in `package.blood` with zero production `needs { ... }` host services — giving Blood developers composable edge-biased generators, O(log N) scalar binary shrinking, Zeller delta-debugging (`ddmin`) sequence shrinking, differential oracle testing, and QuickCheck/PropTest-style stateful command-sequence model checking that also bridges `blood test --fuzz` via `Prng.from_tape(mut t)`.
 
-The package declares **`caps: []`** in `package.blood` and requires zero production `needs { ... }` host services — giving Blood developers composable generators, O(log N) scalar binary shrinking, Zeller delta-debugging (`ddmin`) sequence shrinking, differential oracle testing, and QuickCheck/PropTest-style stateful command-sequence model checking that works inside both regular deterministic `test` blocks and `blood test --fuzz` via `Prng.from_tape(mut t)`.
+## Worked Demo: Shrinking a 50-Op Stateful Failure Down to 3 Ops
 
-## Verification & Performance Scorecard
-
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
-| :--- | :--- |
-| **Capability Isolation** | `caps: []` · zero production `needs {}` host services · bit-exact SplitMix64 · zero IEEE-754 floats |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · **17/17** VM & `-O3` · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**2,296 cases**, 37 corpus, **569 edges** observed; `Prng.from_tape` + generator/shrinker/stateful invariants) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (**89/89** killed, **0 unviable**, 0 timeouts) |
-| **Native `-O3` Speed** | `bench_shrink_sequence_64`: **2,624.1 ns/iter** (~2.6 µs to shrink 64→3 ops) · `bench_stateful_100_cases`: **10,531.0 ns/iter** (~4.2 ns/op across ~2,500 stateful ops) |
-
-## Features (`v0.1.0`)
-
-- **Deterministic Source & Composable Generators ([`gen.blood`](gen.blood)):**
-  - `Prng`: bit-exact SplitMix64 (`Prng.from_seed(seed)` and `Prng.from_tape(mut t: std.Tape)` bridge for `blood test --fuzz`).
-  - Unbiased, overflow-free generators across full integer domains (`0..=u64.MAX` and `i64.MIN..=i64.MAX`): `gen_u64_range`, `gen_i64_range`, `gen_bool_bps`, `gen_bytes`, `gen_ascii_str`, `gen_alnum_str`, `gen_weighted_index`, and `gen_vec_u64`.
-  - Edge-biased generators (`gen_u64_edge_biased`, `gen_i64_edge_biased`) mixing boundary endpoints, `lo + 1`, `hi - 1`, `0`, `±1`, `±2`, midpoint, and powers of two with uniform draws so corner-case bugs trigger rapidly.
-- **Deterministic Shrinking Engine ([`shrink.blood`](shrink.blood)):**
-  - **Scalar O(log N) binary shrinking:** `shrink_u64` & `shrink_i64` shrink any failing scalar toward `target` across full `u64`/`i64` domains without overflow (e.g., shrinking `10_000_000` to an exact threshold `42` in ≤ 26 steps).
-  - **Zeller Delta Debugging (`ddmin`) sequence shrinking:** `shrink_seq_indices` and generic `shrink_commands<C>` shrink failing command/input traces down to a strict 1-minimal failing subsequence.
-  - **Composite byte, string & vector shrinking:** `shrink_bytes` (ddmin deletion + per-byte binary shrink toward `0u8`), `shrink_ascii_str` (ddmin + per-char shrink toward `'a'` preserving valid UTF-8), and `shrink_vec_u64` / `shrink_vec_u64_toward` (ddmin + per-element binary shrink).
-  - **Soundness guarantees:** fails explicitly with `Error.InitialInputPassed` when the initial input passes, guarantees every returned `minimal` candidate still reproduces the failure, and strictly enforces `max_steps`.
-- **Property Runners, Stateful Model Checking & Differential Oracle ([`runner.blood`](runner.blood)):**
-  - `check_u64`, `check_i64`, `check_bytes`, and `check_vec_u64` returning `PropOutcome<T>` (`Passed { cases_run }` or `Failed { seed, case_index, original, minimal, shrink_stats }`).
-  - `check_stateful` / `run_stateful_model`: generates random command sequences (`min_ops..=max_ops`) against a reference oracle and automatically shrinks 50-op failing traces down to their exact minimal 2–4 op reproducer (`StatefulOutcome<C>`).
-  - `check_differential`: compares two implementations `impl_a(x)` vs `impl_b(x)` across edge-biased inputs and shrinks any divergence to the minimal disagreeing input.
-
-## Install
-
-```sh
-blood pkg add github:jackrdye/blood-proptest@v0.1.0 --name blood_proptest
-```
-
-## Quick Example
+Generate random 40–50 command sequences (`Deposit`, `Freeze`, `ApplyInterest`) against a reference oracle; when the buggy SUT forgets the `!frozen` guard on interest, `check_stateful` automatically shrinks the 40+ op trace down to its exact 3-op minimal reproducer `[Deposit(100), Freeze, ApplyInterest]`:
 
 ```blood
 namespace demo
@@ -101,6 +71,40 @@ pub fn find_minimal_bug() -> blood_proptest.StatefulOutcome<AccountCmd> fails { 
     )?
 }
 ```
+
+## Install
+
+```sh
+blood pkg add github:jackrdye/blood-proptest@v0.1.0 --name blood_proptest
+```
+
+> Star `blood-proptest` to keep deterministic shrinking, differential oracles, and stateful model checking in your Blood test suites.
+
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| :--- | :--- |
+| **Capability Isolation** | `caps: []` · zero production `needs {}` host services · bit-exact SplitMix64 · zero IEEE-754 floats |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · **17/17** VM & `-O3` · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**2,296 cases**, 37 corpus, **569 edges** observed; `Prng.from_tape` + generator/shrinker/stateful invariants) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (**89/89** killed, **0 unviable**, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_shrink_sequence_64`: **2,624.1 ns/iter** (~2.6 µs to shrink 64→3 ops) · `bench_stateful_100_cases`: **10,531.0 ns/iter** (~4.2 ns/op across ~2,500 stateful ops) |
+
+## Features (`v0.1.0`)
+
+- **Deterministic Source & Composable Generators ([`gen.blood`](gen.blood)):**
+  - `Prng`: bit-exact SplitMix64 (`Prng.from_seed(seed)` and `Prng.from_tape(mut t: std.Tape)` bridge for `blood test --fuzz`).
+  - Unbiased, overflow-free generators across full integer domains (`0..=u64.MAX` and `i64.MIN..=i64.MAX`): `gen_u64_range`, `gen_i64_range`, `gen_bool_bps`, `gen_bytes`, `gen_ascii_str`, `gen_alnum_str`, `gen_weighted_index`, and `gen_vec_u64`.
+  - Edge-biased generators (`gen_u64_edge_biased`, `gen_i64_edge_biased`) mixing boundary endpoints, `lo + 1`, `hi - 1`, `0`, `±1`, `±2`, midpoint, and powers of two with uniform draws so corner-case bugs trigger rapidly.
+- **Deterministic Shrinking Engine ([`shrink.blood`](shrink.blood)):**
+  - **Scalar O(log N) binary shrinking:** `shrink_u64` & `shrink_i64` shrink any failing scalar toward `target` across full `u64`/`i64` domains without overflow (e.g., shrinking `10_000_000` to an exact threshold `42` in ≤ 26 steps).
+  - **Zeller Delta Debugging (`ddmin`) sequence shrinking:** `shrink_seq_indices` and generic `shrink_commands<C>` shrink failing command/input traces down to a strict 1-minimal failing subsequence.
+  - **Composite byte, string & vector shrinking:** `shrink_bytes` (ddmin deletion + per-byte binary shrink toward `0u8`), `shrink_ascii_str` (ddmin + per-char shrink toward `'a'` preserving valid UTF-8), and `shrink_vec_u64` / `shrink_vec_u64_toward` (ddmin + per-element binary shrink).
+  - **Soundness guarantees:** fails explicitly with `Error.InitialInputPassed` when the initial input passes, guarantees every returned `minimal` candidate still reproduces the failure, and strictly enforces `max_steps`.
+- **Property Runners, Stateful Model Checking & Differential Oracle ([`runner.blood`](runner.blood)):**
+  - `check_u64`, `check_i64`, `check_bytes`, and `check_vec_u64` returning `PropOutcome<T>` (`Passed { cases_run }` or `Failed { seed, case_index, original, minimal, shrink_stats }`).
+  - `check_stateful` / `run_stateful_model`: generates random command sequences (`min_ops..=max_ops`) against a reference oracle and automatically shrinks 50-op failing traces down to their exact minimal 2–4 op reproducer (`StatefulOutcome<C>`).
+  - `check_differential`: compares two implementations `impl_a(x)` vs `impl_b(x)` across edge-biased inputs and shrinks any divergence to the minimal disagreeing input.
 
 ## Verification & Benchmarks
 
