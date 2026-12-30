@@ -1,0 +1,282 @@
+namespace blood_proptest
+
+/// Configuration for deterministic property-based test runs and stateful model checks.
+@derive(Copy, Eq, Show)
+pub struct PropConfig {
+    pub seed: u64
+    pub cases: u64
+    pub max_shrink_steps: u64
+}
+
+/// Outcome of a property-based test over inputs of type `T`.
+@derive(Copy, Eq, Show)
+pub enum PropOutcome<T> {
+    Passed { cases_run: u64 }
+    Failed {
+        seed: u64
+        case_index: u64
+        original: T
+        minimal: T
+        shrink_stats: ShrinkStats
+    }
+}
+
+/// Returns `true` when `outcome` is `PropOutcome.Passed`.
+pub fn PropOutcome.is_passed<T>(outcome: PropOutcome<T>) -> bool {
+    outcome is .Passed { .. }
+}
+
+/// Returns `true` when `outcome` is `PropOutcome.Failed`.
+pub fn PropOutcome.is_failed<T>(outcome: PropOutcome<T>) -> bool {
+    outcome is .Failed { .. }
+}
+
+/// Outcome of a stateful command-sequence model check over commands of type `C`.
+@derive(Eq, Show)
+pub enum StatefulOutcome<C> {
+    Passed {
+        cases_run: u64
+        total_ops: u64
+    }
+    Failed {
+        seed: u64
+        case_index: u64
+        original: Vec<C>
+        minimal: Vec<C>
+        original_len: u64
+        minimal_len: u64
+        failure_reason: str
+        shrink_stats: ShrinkStats
+    }
+}
+
+/// Returns `true` when `outcome` is `StatefulOutcome.Passed`.
+pub fn StatefulOutcome.is_passed<C>(outcome: StatefulOutcome<C>) -> bool {
+    outcome is .Passed { .. }
+}
+
+/// Returns `true` when `outcome` is `StatefulOutcome.Failed`.
+pub fn StatefulOutcome.is_failed<C>(outcome: StatefulOutcome<C>) -> bool {
+    outcome is .Failed { .. }
+}
+
+/// Runs `config.cases` edge-biased `u64` inputs in `[lo, hi_incl]` against `prop`.
+///
+/// `prop` returns `true` when the invariant holds and `false` on failure. On the first failing
+/// case, automatically shrinks the counterexample toward `lo` within `config.max_shrink_steps`.
+pub fn check_u64(
+    config: PropConfig,
+    lo: u64,
+    hi_incl: u64,
+    prop: u64 -> bool,
+) -> PropOutcome<u64> fails { Error } {
+    if config.cases == 0 {
+        fail Error.ZeroBudget
+    }
+    let rng: Prng = Prng.from_seed(config.seed)
+    for case_index in 0..config.cases {
+        let val: u64 = gen_u64_edge_biased(mut rng, lo, hi_incl)?
+        if !prop(val) {
+            let shrunk: ShrinkResult<u64> = shrink_u64(val, lo, config.max_shrink_steps, { x =>
+                !prop(x)
+            })?
+            return PropOutcome.Failed {
+                seed: config.seed,
+                case_index,
+                original: val,
+                minimal: shrunk.minimal,
+                shrink_stats: shrunk.stats,
+            }
+        }
+    }
+    PropOutcome.Passed { cases_run: config.cases }
+}
+
+/// Runs `config.cases` edge-biased `i64` inputs in `[lo, hi_incl]` against `prop`.
+///
+/// On failure, shrinks toward `0` (clamped into `[lo, hi_incl]`).
+pub fn check_i64(
+    config: PropConfig,
+    lo: i64,
+    hi_incl: i64,
+    prop: i64 -> bool,
+) -> PropOutcome<i64> fails { Error } {
+    if config.cases == 0 {
+        fail Error.ZeroBudget
+    }
+    if lo > hi_incl {
+        fail Error.InvalidRange
+    }
+    let target: i64 = std.num.clamp(0i64, lo, hi_incl)
+    let rng: Prng = Prng.from_seed(config.seed)
+    for case_index in 0..config.cases {
+        let val: i64 = gen_i64_edge_biased(mut rng, lo, hi_incl)?
+        if !prop(val) {
+            let shrunk: ShrinkResult<i64> = shrink_i64(val, target, config.max_shrink_steps, { x =>
+                !prop(x)
+            })?
+            return PropOutcome.Failed {
+                seed: config.seed,
+                case_index,
+                original: val,
+                minimal: shrunk.minimal,
+                shrink_stats: shrunk.stats,
+            }
+        }
+    }
+    PropOutcome.Passed { cases_run: config.cases }
+}
+
+/// Runs `config.cases` random byte vectors of length `[min_len, max_len]` against `prop`.
+///
+/// On failure, shrinks via `ddmin` deletion (preserving `len >= min_len`) and per-byte binary
+/// shrinking toward `0u8`.
+pub fn check_bytes(
+    config: PropConfig,
+    min_len: u64,
+    max_len: u64,
+    prop: [u8] -> bool,
+) -> PropOutcome<Vec<u8>> fails { Error } {
+    if config.cases == 0 {
+        fail Error.ZeroBudget
+    }
+    let rng: Prng = Prng.from_seed(config.seed)
+    for case_index in 0..config.cases {
+        let val: Vec<u8> = gen_bytes(mut rng, min_len, max_len)?
+        if !prop(val.view_of()) {
+            let shrunk: ShrinkResult<Vec<u8>> = shrink_bytes(
+                val.clone(),
+                config.max_shrink_steps,
+                { bs => bs.len() >= min_len && !prop(bs) },
+            )?
+            return PropOutcome.Failed {
+                seed: config.seed,
+                case_index,
+                original: val,
+                minimal: shrunk.minimal,
+                shrink_stats: shrunk.stats,
+            }
+        }
+    }
+    PropOutcome.Passed { cases_run: config.cases }
+}
+
+/// Runs `config.cases` random `Vec<u64>` sequences (length `[min_len, max_len]`, elements in
+/// `[lo, hi_incl]`) against `prop`.
+///
+/// On failure, shrinks sequence length via `ddmin` (preserving `len >= min_len`) and shrinks
+/// surviving elements toward `lo`.
+pub fn check_vec_u64(
+    config: PropConfig,
+    min_len: u64,
+    max_len: u64,
+    lo: u64,
+    hi_incl: u64,
+    prop: [u64] -> bool,
+) -> PropOutcome<Vec<u64>> fails { Error } {
+    if config.cases == 0 {
+        fail Error.ZeroBudget
+    }
+    let rng: Prng = Prng.from_seed(config.seed)
+    for case_index in 0..config.cases {
+        let val: Vec<u64> = gen_vec_u64(mut rng, min_len, max_len, lo, hi_incl)?
+        if !prop(val.view_of()) {
+            let shrunk: ShrinkResult<Vec<u64>> = shrink_vec_u64_toward(
+                val.clone(),
+                lo,
+                config.max_shrink_steps,
+                { xs => xs.len() >= min_len && !prop(xs) },
+            )?
+            return PropOutcome.Failed {
+                seed: config.seed,
+                case_index,
+                original: val,
+                minimal: shrunk.minimal,
+                shrink_stats: shrunk.stats,
+            }
+        }
+    }
+    PropOutcome.Passed { cases_run: config.cases }
+}
+
+/// Runs stateful command-sequence model checking across `config.cases` deterministic traces.
+///
+/// Each case draws a command count in `[min_ops, max_ops]`, builds a command trace via
+/// `gen_cmd(mut rng, step_idx)`, and executes `run_sequence(cmds)` against the system under test
+/// and its reference model oracle (`Option.None` = pass, `Option.Some(reason)` = divergence).
+///
+/// When any sequence triggers a failure, automatically runs `ddmin` command-sequence shrinking
+/// to return the minimal failing reproducer trace along with `original_len`, `minimal_len`,
+/// `failure_reason`, and `shrink_stats`.
+pub fn check_stateful<C: std.Clone>(
+    config: PropConfig,
+    min_ops: u64,
+    max_ops: u64,
+    gen_cmd: (mut Prng, u64) -> C,
+    run_sequence: [C] -> Option<str>,
+) -> StatefulOutcome<C> fails { Error } {
+    if config.cases == 0 {
+        fail Error.ZeroBudget
+    }
+    let rng: Prng = Prng.from_seed(config.seed)
+    let total_ops: u64 = 0
+
+    for case_index in 0..config.cases {
+        let op_count: u64 = gen_u64_range(mut rng, min_ops, max_ops)?
+        let cmds: Vec<C> = Vec.with_capacity(op_count)
+        for step_idx in 0..op_count {
+            cmds.push(gen_cmd(mut rng, step_idx))
+        }
+        total_ops += op_count
+
+        if run_sequence(cmds.view_of()).is_some() {
+            let shrunk: ShrinkResult<Vec<C>> = shrink_commands(
+                cmds.clone(),
+                config.max_shrink_steps,
+                { sub => run_sequence(sub).is_some() },
+            )?
+            let reason: str = run_sequence(shrunk.minimal.view_of()) ?? ""
+            let orig_len: u64 = cmds.len()
+            let min_len: u64 = shrunk.minimal.len()
+            return StatefulOutcome.Failed {
+                seed: config.seed,
+                case_index,
+                original: cmds,
+                minimal: shrunk.minimal,
+                original_len: orig_len,
+                minimal_len: min_len,
+                failure_reason: reason,
+                shrink_stats: shrunk.stats,
+            }
+        }
+    }
+
+    StatefulOutcome.Passed {
+        cases_run: config.cases,
+        total_ops,
+    }
+}
+
+/// Alias for [`check_stateful`] for callers preferring explicit model-runner terminology.
+pub fn run_stateful_model<C: std.Clone>(
+    config: PropConfig,
+    min_ops: u64,
+    max_ops: u64,
+    gen_cmd: (mut Prng, u64) -> C,
+    run_sequence: [C] -> Option<str>,
+) -> StatefulOutcome<C> fails { Error } {
+    check_stateful(config, min_ops, max_ops, gen_cmd, run_sequence)?
+}
+
+/// Differential oracle runner comparing `impl_a(x)` against `impl_b(x)` over `config.cases`
+/// edge-biased `u64` inputs in `[lo, hi_incl]`, automatically shrinking any divergence to the
+/// minimal disagreeing input.
+pub fn check_differential<T: Eq>(
+    config: PropConfig,
+    lo: u64,
+    hi_incl: u64,
+    impl_a: u64 -> T,
+    impl_b: u64 -> T,
+) -> PropOutcome<u64> fails { Error } {
+    check_u64(config, lo, hi_incl, { x => impl_a(x) == impl_b(x) })?
+}

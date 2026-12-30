@@ -1,0 +1,256 @@
+namespace blood_proptest
+
+/// Recoverable errors returned by [`blood_proptest`] generators, shrinkers, and runners.
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    InvalidRange
+    EmptyWeights
+    InvalidWeight
+    InvalidBps
+    ZeroBudget
+    InitialInputPassed
+}
+
+/// Deterministic SplitMix64 pseudorandom source for property-based testing.
+///
+/// Can be constructed from an explicit `u64` seed via [`Prng.from_seed`] for standalone
+/// deterministic `test` blocks, or seeded from a `std.Tape` via [`Prng.from_tape`] inside
+/// `blood test --fuzz` targets.
+@derive(Copy, Eq, Show)
+pub struct Prng {
+    priv state: u64
+}
+
+/// Creates a deterministic [`Prng`] initialized from `seed`.
+pub fn Prng.from_seed(seed: u64) -> Prng {
+    Prng { state: seed }
+}
+
+/// Bridges a Blood fuzzer `std.Tape` into a deterministic [`Prng`] by drawing a 64-bit seed
+/// from `t`.
+pub fn Prng.from_tape(mut t: std.Tape) -> Prng {
+    Prng { state: t.pick_any() }
+}
+
+/// Returns the internal 64-bit state word of this [`Prng`].
+pub fn Prng.state(rng: Prng) -> u64 {
+    rng.state
+}
+
+/// Advances the SplitMix64 generator and returns the next pseudorandom `u64`.
+@overflow(wrap)
+pub fn Prng.next_u64(mut rng: Prng) -> u64 {
+    rng.state = rng.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = rng.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Returns an unbiased pseudorandom `u64` in `[0, bound)` using rejection sampling.
+/// Caller guarantees `bound >= 2`.
+priv fn next_bounded(mut rng: Prng, bound: u64) -> u64 {
+    let threshold: u64 = (std.u64.MAX - bound + 1) % bound
+    loop {
+        let r: u64 = rng.next_u64()
+        if r >= threshold {
+            break r % bound
+        }
+    }
+}
+
+/// Order-preserving bijection mapping `i64` (`MIN..=MAX`) onto `u64` (`0..=MAX`).
+priv fn i64_to_ordered_u64(x: i64) -> u64 {
+    x.cast_unsigned() ^ 0x8000_0000_0000_0000u64
+}
+
+/// Inverse bijection mapping ordered `u64` (`0..=MAX`) back to `i64` (`MIN..=MAX`).
+priv fn ordered_u64_to_i64(x: u64) -> i64 {
+    (x ^ 0x8000_0000_0000_0000u64).cast_signed()
+}
+
+/// Generates an unbiased `u64` in the inclusive range `[lo, hi_incl]`.
+///
+/// Fails with `Error.InvalidRange` when `lo > hi_incl`.
+pub fn gen_u64_range(mut rng: Prng, lo: u64, hi_incl: u64) -> u64 fails { Error } {
+    if lo > hi_incl {
+        fail Error.InvalidRange
+    }
+    if lo == hi_incl {
+        return lo
+    }
+    let span: u64 = hi_incl - lo
+    if span == std.u64.MAX {
+        return rng.next_u64()
+    }
+    lo + next_bounded(mut rng, span + 1)
+}
+
+/// Generates an unbiased `i64` in the inclusive range `[lo, hi_incl]`, supporting the full
+/// `i64.MIN..=i64.MAX` domain without overflow.
+///
+/// Fails with `Error.InvalidRange` when `lo > hi_incl`.
+pub fn gen_i64_range(mut rng: Prng, lo: i64, hi_incl: i64) -> i64 fails { Error } {
+    let lo_u: u64 = i64_to_ordered_u64(lo)
+    let hi_u: u64 = i64_to_ordered_u64(hi_incl)
+    let picked: u64 = gen_u64_range(mut rng, lo_u, hi_u)?
+    ordered_u64_to_i64(picked)
+}
+
+/// Generates a `bool` that is `true` with probability `bps / 10_000` (basis points).
+///
+/// `bps == 0` always returns `false`; `bps == 10_000` always returns `true`.
+/// Fails with `Error.InvalidBps` when `bps > 10_000`.
+pub fn gen_bool_bps(mut rng: Prng, bps: u64) -> bool fails { Error } {
+    if bps > 10_000 {
+        fail Error.InvalidBps
+    }
+    gen_u64_range(mut rng, 0, 9_999)? < bps
+}
+
+/// Generates a `Vec<u8>` whose length is drawn uniformly from `[min_len, max_len]`.
+///
+/// Fails with `Error.InvalidRange` when `min_len > max_len`.
+pub fn gen_bytes(mut rng: Prng, min_len: u64, max_len: u64) -> Vec<u8> fails { Error } {
+    let len: u64 = gen_u64_range(mut rng, min_len, max_len)?
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push((rng.next_u64() & 0xFFu64).to_u8())
+    }
+    out
+}
+
+/// Generates a printable ASCII string (`0x20..=0x7E`, `' '..='~'`) of length in `[min_len, max_len]`.
+///
+/// Fails with `Error.InvalidRange` when `min_len > max_len`.
+pub fn gen_ascii_str(mut rng: Prng, min_len: u64, max_len: u64) -> str fails { Error } {
+    let len: u64 = gen_u64_range(mut rng, min_len, max_len)?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        let ch: u8 = gen_u64_range(mut rng, 32, 126)?.to_u8()
+        buf.push_byte(ch)
+    }
+    match try buf.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+/// Generates an alphanumeric ASCII string (`0-9`, `A-Z`, `a-z`) of length in `[min_len, max_len]`.
+///
+/// Fails with `Error.InvalidRange` when `min_len > max_len`.
+pub fn gen_alnum_str(mut rng: Prng, min_len: u64, max_len: u64) -> str fails { Error } {
+    let len: u64 = gen_u64_range(mut rng, min_len, max_len)?
+    let alphabet: [u8] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        let idx: u64 = gen_u64_range(mut rng, 0, 61)?
+        buf.push_byte(alphabet[idx])
+    }
+    match try buf.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+/// Selects an index in `0..weights.len()` with probability proportional to `weights[i]`.
+///
+/// Fails with `Error.EmptyWeights` if `weights` is empty, or `Error.InvalidWeight` if the sum
+/// of weights is zero.
+pub fn gen_weighted_index(mut rng: Prng, weights: [u32]) -> u64 fails { Error } {
+    if weights.is_empty() {
+        fail Error.EmptyWeights
+    }
+    let total: u64 = 0
+    for i in 0..weights.len() {
+        total += weights[i].to_u64()
+    }
+    if total == 0 {
+        fail Error.InvalidWeight
+    }
+    let pick: u64 = gen_u64_range(mut rng, 0, total - 1)?
+    let acc: u64 = 0
+    for i in 0..weights.len() {
+        acc += weights[i].to_u64()
+        if pick < acc {
+            return i
+        }
+    }
+    0
+}
+
+/// Generates a `Vec<u64>` with length in `[min_len, max_len]` and each element in `[lo, hi_incl]`.
+///
+/// Fails with `Error.InvalidRange` when `min_len > max_len` or `lo > hi_incl`.
+pub fn gen_vec_u64(
+    mut rng: Prng,
+    min_len: u64,
+    max_len: u64,
+    lo: u64,
+    hi_incl: u64,
+) -> Vec<u64> fails { Error } {
+    if lo > hi_incl {
+        fail Error.InvalidRange
+    }
+    let len: u64 = gen_u64_range(mut rng, min_len, max_len)?
+    let out: Vec<u64> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(gen_u64_range(mut rng, lo, hi_incl)?)
+    }
+    out
+}
+
+/// Generates a `u64` in `[lo, hi_incl]` with edge-case bias (~30% boundary & powers-of-two draws,
+/// ~70% uniform draws) so boundary bugs trigger rapidly.
+///
+/// Edge candidates include `lo`, `hi_incl`, `lo + 1`, `hi_incl - 1`, midpoint, `0`, `1`, and
+/// in-range powers of two.
+/// Fails with `Error.InvalidRange` when `lo > hi_incl`.
+pub fn gen_u64_edge_biased(mut rng: Prng, lo: u64, hi_incl: u64) -> u64 fails { Error } {
+    if lo > hi_incl {
+        fail Error.InvalidRange
+    }
+    if lo == hi_incl {
+        return lo
+    }
+    let mode: u64 = gen_u64_range(mut rng, 0, 9)?
+    if mode >= 3 {
+        return gen_u64_range(mut rng, lo, hi_incl)?
+    }
+    let edges: Vec<u64> = [lo, hi_incl, lo + 1, hi_incl - 1, lo + (hi_incl - lo) / 2]
+    for bit in 0..64 {
+        let p: u64 = 1u64 << bit
+        if p > lo && p < hi_incl {
+            edges.push(p)
+        }
+    }
+    let idx: u64 = gen_u64_range(mut rng, 0, edges.len() - 1)?
+    edges[idx]
+}
+
+/// Generates an `i64` in `[lo, hi_incl]` with edge-case bias (~30% boundary/zero/sign-edge draws,
+/// ~70% uniform draws).
+///
+/// Fails with `Error.InvalidRange` when `lo > hi_incl`.
+pub fn gen_i64_edge_biased(mut rng: Prng, lo: i64, hi_incl: i64) -> i64 fails { Error } {
+    if lo > hi_incl {
+        fail Error.InvalidRange
+    }
+    if lo == hi_incl {
+        return lo
+    }
+    let mode: u64 = gen_u64_range(mut rng, 0, 9)?
+    if mode >= 3 {
+        return gen_i64_range(mut rng, lo, hi_incl)?
+    }
+    let edges: Vec<i64> = [lo, hi_incl, lo + 1i64, hi_incl - 1i64]
+    let specials: [i64; 5] = [-1i64, 0i64, 1i64, -2i64, 2i64]
+    for i in 0..5 {
+        let s: i64 = specials[i]
+        if s > lo && s < hi_incl {
+            edges.push(s)
+        }
+    }
+    let idx: u64 = gen_u64_range(mut rng, 0, edges.len() - 1)?
+    edges[idx]
+}

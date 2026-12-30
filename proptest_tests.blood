@@ -1,0 +1,979 @@
+namespace blood_proptest
+
+// =============================================================================
+// 1. Deterministic PRNG, SplitMix64 Golden Vectors & Tape Bridge
+// =============================================================================
+
+test "prng determinism, SplitMix64 golden vectors, and state accessor" {
+    let a: Prng = Prng.from_seed(0)
+    let b: Prng = Prng.from_seed(0)
+    assert a.state() == 0
+
+    // Exact SplitMix64 reference outputs for seed 0 (kills any arithmetic/shift mutant in next_u64)
+    let v0: u64 = a.next_u64()
+    let v1: u64 = a.next_u64()
+    let v2: u64 = a.next_u64()
+    assert v0 == 0xE220_A839_7B1D_CDAFu64
+    assert v1 == 0x6E78_9E6A_A1B9_65F4u64
+    assert v2 == 0x06C4_5D18_8009_454Fu64
+
+    assert b.next_u64() == v0
+    assert b.next_u64() == v1
+    assert b.next_u64() == v2
+    assert a.state() == b.state()
+    assert a.state() != 0
+
+    // Distinct seeds produce distinct streams
+    let c: Prng = Prng.from_seed(1)
+    assert c.next_u64() != v0
+}
+
+test "prng from_tape bridge reproduces identically across equal tapes" {
+    let t1: std.Tape = std.tape.fresh(4242)
+    let t2: std.Tape = std.tape.fresh(4242)
+    let r1: Prng = Prng.from_tape(mut t1)
+    let r2: Prng = Prng.from_tape(mut t2)
+    assert r1.state() == r2.state()
+    for _ in 0..32 {
+        assert r1.next_u64() == r2.next_u64()
+    }
+}
+
+// =============================================================================
+// 2. Composable Generators: Ranges, Bounds, Edge Bias, Strings & Weights
+// =============================================================================
+
+test "gen_u64_range: validation, singleton, full domain, and bounds" {
+    let rng: Prng = Prng.from_seed(101)
+    assert (try gen_u64_range(mut rng, 10, 9)) == Result.Err(Error.InvalidRange)
+    let state_before: u64 = rng.state()
+    assert gen_u64_range(mut rng, 77, 77)? == 77
+    assert rng.state() == state_before
+
+    // Exact rejection-sampling threshold boundary test using SplitMix64 seed 0 draw #3 (v2):
+    // bound = 2^64 - v2 => threshold == v2, so r == v2 MUST be accepted on the exact boundary.
+    let exact_rng: Prng = Prng.from_seed(0)
+    let _ = exact_rng.next_u64()
+    let _ = exact_rng.next_u64()
+    let v2: u64 = 0x06C4_5D18_8009_454Fu64
+    let exact_hi: u64 = std.u64.MAX - v2
+    assert gen_u64_range(mut exact_rng, 0, exact_hi)? == v2
+
+    // Small range [5, 8]: must hit every value and never go out of bounds
+    let seen: [bool; 4] = [false, false, false, false]
+    for _ in 0..120 {
+        let x: u64 = gen_u64_range(mut rng, 5, 8)?
+        assert x >= 5 && x <= 8
+        seen[x - 5] = true
+    }
+    assert seen[0] && seen[1] && seen[2] && seen[3]
+
+    // Non-power-of-two modulus (bound = 3) exercises threshold calculation
+    let counts: [u64; 3] = [0, 0, 0]
+    for _ in 0..300 {
+        let x: u64 = gen_u64_range(mut rng, 0, 2)?
+        assert x <= 2
+        counts[x] += 1
+    }
+    assert counts[0] > 50 && counts[1] > 50 && counts[2] > 50
+
+    // Full u64 domain and near-MAX domain without overflow
+    let full_hi: bool = false
+    let full_lo: bool = false
+    for _ in 0..64 {
+        let v: u64 = gen_u64_range(mut rng, 0, std.u64.MAX)?
+        if v > (std.u64.MAX / 2) { full_hi = true } else { full_lo = true }
+    }
+    assert full_hi && full_lo
+
+    let hi_min: u64 = std.u64.MAX - 2
+    for _ in 0..40 {
+        let v: u64 = gen_u64_range(mut rng, hi_min, std.u64.MAX)?
+        assert v >= hi_min
+    }
+}
+
+test "gen_i64_range: validation, negative/crossing ranges, and full i64 domain" {
+    let rng: Prng = Prng.from_seed(202)
+    assert (try gen_i64_range(mut rng, 5i64, -5i64)) == Result.Err(Error.InvalidRange)
+    assert gen_i64_range(mut rng, -42i64, -42i64)? == -42i64
+
+    let saw_neg: bool = false
+    let saw_zero: bool = false
+    let saw_pos: bool = false
+    for _ in 0..200 {
+        let x: i64 = gen_i64_range(mut rng, -3i64, 3i64)?
+        assert x >= -3i64 && x <= 3i64
+        if x < 0i64 { saw_neg = true }
+        if x == 0i64 { saw_zero = true }
+        if x > 0i64 { saw_pos = true }
+    }
+    assert saw_neg && saw_zero && saw_pos
+
+    // Full i64.MIN..=i64.MAX domain without overflow
+    let full_neg: bool = false
+    let full_pos: bool = false
+    for _ in 0..64 {
+        let x: i64 = gen_i64_range(mut rng, std.i64.MIN, std.i64.MAX)?
+        if x < 0i64 { full_neg = true } else { full_pos = true }
+    }
+    assert full_neg && full_pos
+}
+
+test "gen_bool_bps: validation, exact 0/10000 extremes, and midpoint distribution" {
+    let rng: Prng = Prng.from_seed(303)
+    assert (try gen_bool_bps(mut rng, 10_001)) == Result.Err(Error.InvalidBps)
+
+    for _ in 0..50 {
+        assert !gen_bool_bps(mut rng, 0)?
+        assert gen_bool_bps(mut rng, 10_000)?
+    }
+
+    // Seed 29 draws exact 0 in [0, 9999] on its first step, proving bps == 0 uses strict `<`.
+    let zero_hit: Prng = Prng.from_seed(29)
+    assert !gen_bool_bps(mut zero_hit, 0)?
+    let zero_hit_1: Prng = Prng.from_seed(29)
+    assert gen_bool_bps(mut zero_hit_1, 1)?
+
+    let trues: u64 = 0
+    for _ in 0..400 {
+        if gen_bool_bps(mut rng, 5_000)? {
+            trues += 1
+        }
+    }
+    assert trues > 140 && trues < 260
+}
+
+test "gen_bytes, gen_ascii_str, gen_alnum_str, and gen_vec_u64" {
+    let rng: Prng = Prng.from_seed(404)
+    assert (try gen_bytes(mut rng, 5, 4)) == Result.Err(Error.InvalidRange)
+    assert (try gen_ascii_str(mut rng, 5, 4)) == Result.Err(Error.InvalidRange)
+    assert (try gen_alnum_str(mut rng, 5, 4)) == Result.Err(Error.InvalidRange)
+    assert (try gen_vec_u64(mut rng, 5, 4, 0, 10)) == Result.Err(Error.InvalidRange)
+    assert (try gen_vec_u64(mut rng, 0, 0, 10, 9)) == Result.Err(Error.InvalidRange)
+
+    // gen_bytes
+    let saw_high_byte: bool = false
+    for _ in 0..40 {
+        let bs: Vec<u8> = gen_bytes(mut rng, 2, 10)?
+        assert bs.len() >= 2 && bs.len() <= 10
+        for b in bs {
+            if b >= 128u8 { saw_high_byte = true }
+        }
+    }
+    assert saw_high_byte
+
+    // gen_ascii_str: every byte strictly in 0x20..=0x7E
+    let saw_space: bool = false
+    let saw_tilde: bool = false
+    for _ in 0..200 {
+        let s: str = gen_ascii_str(mut rng, 8, 16)?
+        let raw: [u8] = s
+        assert raw.len() >= 8 && raw.len() <= 16
+        for b in raw {
+            assert b >= 32u8 && b <= 126u8
+            if b == 32u8 { saw_space = true }
+            if b == 126u8 { saw_tilde = true }
+        }
+    }
+    assert saw_space && saw_tilde
+
+    // gen_alnum_str: strictly 0-9, A-Z, a-z
+    let saw_digit: bool = false
+    let saw_upper: bool = false
+    let saw_lower: bool = false
+    for _ in 0..100 {
+        let s: str = gen_alnum_str(mut rng, 6, 12)?
+        let raw: [u8] = s
+        assert raw.len() >= 6 && raw.len() <= 12
+        for b in raw {
+            let is_d: bool = b >= '0' && b <= '9'
+            let is_u: bool = b >= 'A' && b <= 'Z'
+            let is_l: bool = b >= 'a' && b <= 'z'
+            assert is_d || is_u || is_l
+            if is_d { saw_digit = true }
+            if is_u { saw_upper = true }
+            if is_l { saw_lower = true }
+        }
+    }
+    assert saw_digit && saw_upper && saw_lower
+
+    // gen_vec_u64 (including singleton element range lo == hi_incl)
+    assert gen_vec_u64(mut rng, 2, 2, 7, 7)? == [7, 7]
+    for _ in 0..40 {
+        let xs: Vec<u64> = gen_vec_u64(mut rng, 1, 8, 50, 60)?
+        assert xs.len() >= 1 && xs.len() <= 8
+        for x in xs {
+            assert x >= 50 && x <= 60
+        }
+    }
+}
+
+test "gen_weighted_index: validation, zero weights skipped, and proportional sampling" {
+    let rng: Prng = Prng.from_seed(505)
+    let empty: Vec<u32> = []
+    assert (try gen_weighted_index(mut rng, empty.view_of())) == Result.Err(Error.EmptyWeights)
+    let zeros: [u32; 3] = [0u32, 0u32, 0u32]
+    assert (try gen_weighted_index(mut rng, zeros)) == Result.Err(Error.InvalidWeight)
+
+    let weights: [u32; 4] = [10u32, 0u32, 70u32, 20u32]
+    let hits: [u64; 4] = [0, 0, 0, 0]
+    for _ in 0..500 {
+        let idx: u64 = gen_weighted_index(mut rng, weights)?
+        assert idx < 4
+        hits[idx] += 1
+    }
+    assert hits[1] == 0
+    assert hits[2] > hits[3]
+    assert hits[3] > hits[0]
+    assert hits[0] > 15
+
+    // Leading zero weight + sole unit weight proves pick in [0, total - 1] and strict `pick < acc`
+    let w01: [u32; 2] = [0u32, 1u32]
+    for _ in 0..25 {
+        assert gen_weighted_index(mut rng, w01)? == 1
+    }
+}
+
+test "gen_u64_edge_biased and gen_i64_edge_biased rapidly hit boundaries and powers of two" {
+    let rng: Prng = Prng.from_seed(606)
+    for _ in 0..30 {
+        assert (try gen_u64_edge_biased(mut rng, 100, 99)) == Result.Err(Error.InvalidRange)
+    }
+    let u_st: u64 = rng.state()
+    assert gen_u64_edge_biased(mut rng, 7, 7)? == 7
+    assert rng.state() == u_st
+
+    let hit_lo: bool = false
+    let hit_hi: bool = false
+    let hit_lo1: bool = false
+    let hit_hi1: bool = false
+    let hit_pow2: bool = false
+    let hit_interior: bool = false
+    for _ in 0..300 {
+        let v: u64 = gen_u64_edge_biased(mut rng, 0, 1_000_000)?
+        assert v <= 1_000_000
+        if v == 0 { hit_lo = true }
+        if v == 1 { hit_lo1 = true }
+        if v == 999_999 { hit_hi1 = true }
+        if v == 1_000_000 { hit_hi = true }
+        if v == 65_536 || v == 1024 { hit_pow2 = true }
+        if v > 10 && v < 999_990 && v != 500_000 && (v & (v - 1)) != 0 {
+            hit_interior = true
+        }
+    }
+    assert hit_lo && hit_lo1 && hit_hi1 && hit_hi && hit_pow2 && hit_interior
+
+    // Wide range [100_000, 10_000_000] verifies lo + 1 (100_001) and hi_incl - 1 (9_999_999)
+    // come strictly from the edge pool (uniform probability in 200 draws is ~0.00002).
+    let hit_lo_plus_1: bool = false
+    let hit_hi_minus_1: bool = false
+    for _ in 0..200 {
+        let v: u64 = gen_u64_edge_biased(mut rng, 100_000, 10_000_000)?
+        if v == 100_001 { hit_lo_plus_1 = true }
+        if v == 9_999_999 { hit_hi_minus_1 = true }
+    }
+    assert hit_lo_plus_1 && hit_hi_minus_1
+
+    // Range [4, 16] has power-of-two endpoints (4 and 16) testing p > lo && p < hi_incl,
+    // plus verifying exact 30% edge mode frequency on a large sample.
+    let e_rng: Prng = Prng.from_seed(42)
+    let edge_hits_big: u64 = 0
+    for _ in 0..1_000 {
+        let v: u64 = gen_u64_edge_biased(mut e_rng, 10_000, 1_000_000_000)?
+        if v == 10_000 || v == 10_001 || v == 999_999_999 || v == 1_000_000_000
+            || v == 500_005_000 || (v & (v - 1)) == 0
+        {
+            edge_hits_big += 1
+        }
+    }
+    assert edge_hits_big >= 250 && edge_hits_big <= 350
+
+    // Exact endpoint power-of-two golden vector on [4, 16] (distinguishes edges.len() == 6 vs 7/8)
+    let p_rng: Prng = Prng.from_seed(99)
+    let p_sum: u64 = 0
+    for _ in 0..200 {
+        let v: u64 = gen_u64_edge_biased(mut p_rng, 4, 16)?
+        assert v >= 4 && v <= 16
+        p_sum += v
+    }
+    assert p_sum == 2022
+
+    // Full u64 domain (0..=u64.MAX) exercises bit 63 power-of-two without overflow
+    for _ in 0..40 {
+        let _ = gen_u64_edge_biased(mut rng, 0, std.u64.MAX)?
+    }
+
+    // Sub-range with lo > 0 checks p > lo filter
+    for _ in 0..100 {
+        let v: u64 = gen_u64_edge_biased(mut rng, 500, 1_000)?
+        assert v >= 500 && v <= 1_000
+    }
+
+    // gen_i64_edge_biased
+    for _ in 0..30 {
+        assert (try gen_i64_edge_biased(mut rng, 5i64, -5i64)) == Result.Err(Error.InvalidRange)
+    }
+    let i_st: u64 = rng.state()
+    assert gen_i64_edge_biased(mut rng, -9i64, -9i64)? == -9i64
+    assert rng.state() == i_st
+
+    let i_hit_lo: bool = false
+    let i_hit_zero: bool = false
+    let i_hit_hi: bool = false
+    let i_hit_mid: bool = false
+    let i_edge_hits: u64 = 0
+    let i_rng: Prng = Prng.from_seed(42)
+    for _ in 0..1_000 {
+        let v: i64 = gen_i64_edge_biased(mut i_rng, -1_000_000_000i64, 1_000_000_000i64)?
+        assert v >= -1_000_000_000i64 && v <= 1_000_000_000i64
+        if v == -1_000_000_000i64 { i_hit_lo = true }
+        if v == 0i64 { i_hit_zero = true }
+        if v == 1_000_000_000i64 { i_hit_hi = true }
+        if v > 10i64 && v < 999_000_000i64 { i_hit_mid = true }
+        if v == -1_000_000_000i64 || v == -999_999_999i64 || v == 999_999_999i64
+            || v == 1_000_000_000i64 || (v >= -2i64 && v <= 2i64)
+        {
+            i_edge_hits += 1
+        }
+    }
+    assert i_hit_lo && i_hit_zero && i_hit_hi && i_hit_mid
+    assert i_edge_hits >= 250 && i_edge_hits <= 350
+
+    // Specials right at endpoints lo == -2 and hi == 2 exercise s > lo && s < hi_incl
+    let sp_rng: Prng = Prng.from_seed(77)
+    let sp_acc: i64 = 0i64
+    for _ in 0..200 {
+        let v: i64 = gen_i64_edge_biased(mut sp_rng, -2i64, 2i64)?
+        assert v >= -2i64 && v <= 2i64
+        sp_acc += v
+    }
+    assert sp_acc == -24i64
+
+    // Strictly positive i64 range verifies specials outside [lo, hi] are excluded
+    for _ in 0..80 {
+        let v: i64 = gen_i64_edge_biased(mut rng, 50i64, 100i64)?
+        assert v >= 50i64 && v <= 100i64
+    }
+}
+
+// =============================================================================
+// 3. Scalar Binary Shrinking (shrink_u64 & shrink_i64)
+// =============================================================================
+
+test "shrink_u64: O(log N) exact boundary, upward shrink, target hit, budget, and error" {
+    // Passing initial input returns Error.InitialInputPassed
+    assert (try shrink_u64(10, 0, 100, { x => x >= 42 })) == Result.Err(Error.InitialInputPassed)
+
+    // 10_000_000 shrinks to exact threshold 42 in O(log N) steps!
+    let res: ShrinkResult<u64> = shrink_u64(10_000_000, 0, 64, { x => x >= 42 })?
+    assert res.minimal == 42
+    assert res.stats.original_size == 10_000_000
+    assert res.stats.minimal_size == 42
+    assert res.stats.steps_tried <= 26
+    assert res.stats.improvements >= 10
+
+    // Upward shrinking: initial < target (10 toward 10_000, fails for x <= 500) -> exact 500
+    let up: ShrinkResult<u64> = shrink_u64(10, 10_000, 64, { x => x <= 500 })?
+    assert up.minimal == 500
+    assert up.stats.original_size == 9_990
+    assert up.stats.minimal_size == 9_500
+    assert up.stats.steps_tried <= 16
+
+    // Target itself fails -> immediate 1-step jump to target
+    let hit_t: ShrinkResult<u64> = shrink_u64(999, 5, 64, { x => x >= 5 })?
+    assert hit_t.minimal == 5
+    assert hit_t.stats.steps_tried == 1
+    assert hit_t.stats.improvements == 1
+    assert hit_t.stats.minimal_size == 0
+
+    // Already at target or zero budget -> 0 steps
+    let at_t: ShrinkResult<u64> = shrink_u64(7, 7, 64, { x => x == 7 })?
+    assert at_t.minimal == 7 && at_t.stats.steps_tried == 0
+    let zero_b: ShrinkResult<u64> = shrink_u64(100, 0, 0, { x => x >= 42 })?
+    assert zero_b.minimal == 100 && zero_b.stats.steps_tried == 0
+
+    // Tight step budget is strictly enforced while keeping failing invariant
+    let capped: ShrinkResult<u64> = shrink_u64(1_000_000, 0, 4, { x => x >= 42 })?
+    assert capped.minimal >= 42 && capped.minimal < 1_000_000
+    assert capped.stats.steps_tried == 4
+}
+
+test "shrink_i64: negative threshold, positive threshold, and full i64.MIN..=i64.MAX" {
+    assert (try shrink_i64(0i64, 0i64, 50, { x => x <= -42i64 })) == Result.Err(Error.InitialInputPassed)
+
+    let neg: ShrinkResult<i64> = shrink_i64(-10_000_000i64, 0i64, 64, { x => x <= -42i64 })?
+    assert neg.minimal == -42i64
+    assert neg.stats.original_size == 10_000_000
+    assert neg.stats.minimal_size == 42
+    assert neg.stats.steps_tried <= 26
+
+    // Extreme i64.MIN toward 0 without overflow
+    let extreme: ShrinkResult<i64> = shrink_i64(std.i64.MIN, 0i64, 100, { x => x <= -1_000i64 })?
+    assert extreme.minimal == -1_000i64
+    assert extreme.stats.steps_tried <= 65
+}
+
+// =============================================================================
+// 4. Delta Debugging (ddmin), Bytes, ASCII String & Vec<u64> Shrinking
+// =============================================================================
+
+priv fn slice_contains_u64(xs: [u64], needle: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_ordered_5_27_58(idxs: [u64]) -> bool {
+    let stage: u64 = 0
+    for i in 0..idxs.len() {
+        let v: u64 = idxs[i]
+        if stage == 0 && v == 5 { stage = 1 }
+        else if stage == 1 && v == 27 { stage = 2 }
+        else if stage == 2 && v == 58 { stage = 3 }
+    }
+    stage == 3
+}
+
+test "shrink_seq_indices (ddmin): shrinks 64-item sequence to exact 3-element reproducer" {
+    // Passing initial input returns Error.InitialInputPassed
+    assert (try shrink_seq_indices(10, 100, { _ => false })) == Result.Err(Error.InitialInputPassed)
+
+    // Empty sequence or zero budget
+    let empty_init: ShrinkResult<Vec<u64>> = shrink_seq_indices(0, 10, { _ => true })?
+    assert empty_init.minimal.is_empty() && empty_init.stats.steps_tried == 0
+    let zero_budget: ShrinkResult<Vec<u64>> = shrink_seq_indices(8, 0, { _ => true })?
+    assert zero_budget.minimal.len() == 8 && zero_budget.stats.steps_tried == 0
+
+    // Empty subsequence fails -> shrinks immediately in 1 step
+    let to_empty: ShrinkResult<Vec<u64>> = shrink_seq_indices(20, 100, { _ => true })?
+    assert to_empty.minimal.is_empty()
+    assert to_empty.stats.steps_tried == 1
+    assert to_empty.stats.improvements == 1
+    assert to_empty.stats.original_size == 20
+    assert to_empty.stats.minimal_size == 0
+
+    // 1-element non-empty-failing sequence must take exactly 1 step (empty probe only)
+    let one_el: ShrinkResult<Vec<u64>> = shrink_seq_indices(1, 20, { idxs => idxs.len() == 1 })?
+    assert one_el.minimal == [0]
+    assert one_el.stats.steps_tried == 1
+
+    // Exact step-count check on 4-element sequence requiring [0, 3]:
+    // proves Phase B is skipped when n == 2 (16 steps exact, not 20).
+    let pair4: ShrinkResult<Vec<u64>> = shrink_seq_indices(4, 100, { idxs =>
+        slice_contains_u64(idxs, 0) && slice_contains_u64(idxs, 3)
+    })?
+    assert pair4.minimal == [0, 3]
+    assert pair4.stats.steps_tried == 16
+
+    // Single critical element in 40-element sequence
+    let single: ShrinkResult<Vec<u64>> = shrink_seq_indices(40, 200, { idxs => slice_contains_u64(idxs, 29) })?
+    assert single.minimal == [29]
+
+    // 3 scattered critical elements in 64-element sequence (ordered: 5 before 27 before 58)
+    let res3: ShrinkResult<Vec<u64>> = shrink_seq_indices(64, 500, { idxs => has_ordered_5_27_58(idxs) })?
+    assert res3.minimal == [5, 27, 58]
+    assert res3.stats.original_size == 64
+    assert res3.stats.minimal_size == 3
+    assert res3.stats.steps_tried <= 150
+
+    // Tight step budget caps steps_tried while preserving failing predicate
+    let capped: ShrinkResult<Vec<u64>> = shrink_seq_indices(64, 6, { idxs => has_ordered_5_27_58(idxs) })?
+    assert capped.stats.steps_tried == 6
+    assert has_ordered_5_27_58(capped.minimal.view_of())
+}
+
+test "shrink_bytes, shrink_ascii_str, and shrink_vec_u64 shrink length and values" {
+    // shrink_bytes: requires at least 2 bytes both >= 100
+    let raw: Vec<u8> = [10u8, 250u8, 3u8, 99u8, 200u8, 12u8, 44u8, 7u8]
+    let b_res: ShrinkResult<Vec<u8>> = shrink_bytes(raw, 200, { bs =>
+        let cnt: u64 = 0
+        for i in 0..bs.len() {
+            if bs[i] >= 100u8 { cnt += 1 }
+        }
+        cnt >= 2
+    })?
+    assert b_res.minimal == [100u8, 100u8]
+    assert b_res.stats.original_size == 8
+    assert b_res.stats.minimal_size == 2
+
+    // shrink_ascii_str: requires a string containing at least 2 chars >= 'c'
+    let s_res: ShrinkResult<str> = shrink_ascii_str("abxyz123z!", 200, { s =>
+        let bs: [u8] = s
+        let cnt: u64 = 0
+        for i in 0..bs.len() {
+            if bs[i] >= 'c' { cnt += 1 }
+        }
+        cnt >= 2
+    })?
+    assert s_res.minimal == "cc"
+    assert s_res.stats.minimal_size == 2
+
+    // shrink_vec_u64: requires two elements summing >= 100
+    let v_init: Vec<u64> = [1, 500, 2, 3, 4, 800, 5, 6]
+    let v_res: ShrinkResult<Vec<u64>> = shrink_vec_u64(v_init, 300, { xs =>
+        let sum: u64 = 0
+        for i in 0..xs.len() {
+            sum = sum.saturating_add(xs[i])
+        }
+        xs.len() >= 2 && sum >= 100
+    })?
+    assert v_res.minimal.len() == 2
+    assert v_res.minimal[0] == 0
+    assert v_res.minimal[1] == 100
+}
+
+// =============================================================================
+// 5. Property Runners & Differential Oracle
+// =============================================================================
+
+test "check_u64, check_i64, check_bytes, check_vec_u64: pass, fail-and-shrink, validation, determinism" {
+    let bad_cfg: PropConfig = PropConfig { seed: 1, cases: 0, max_shrink_steps: 50 }
+    assert (try check_u64(bad_cfg, 0, 10, { _ => true })) == Result.Err(Error.ZeroBudget)
+    assert (try check_i64(bad_cfg, 0i64, 10i64, { _ => true })) == Result.Err(Error.ZeroBudget)
+    assert (try check_bytes(bad_cfg, 0, 10, { _ => true })) == Result.Err(Error.ZeroBudget)
+    assert (try check_vec_u64(bad_cfg, 0, 10, 0, 10, { _ => true })) == Result.Err(Error.ZeroBudget)
+
+    let cfg: PropConfig = PropConfig { seed: 777, cases: 200, max_shrink_steps: 200 }
+    assert (try check_u64(cfg, 20, 10, { _ => true })) == Result.Err(Error.InvalidRange)
+    assert (try check_i64(cfg, 20i64, 10i64, { _ => true })) == Result.Err(Error.InvalidRange)
+    assert (try check_bytes(cfg, 10, 5, { _ => true })) == Result.Err(Error.InvalidRange)
+    assert (try check_vec_u64(cfg, 10, 5, 0, 10, { _ => true })) == Result.Err(Error.InvalidRange)
+    assert (try check_vec_u64(cfg, 0, 5, 10, 5, { _ => true })) == Result.Err(Error.InvalidRange)
+
+    // Passing properties
+    let pass_u: PropOutcome<u64> = check_u64(cfg, 0, 1_000, { x => x <= 1_000 })?
+    assert pass_u.is_passed() && !pass_u.is_failed()
+    assert pass_u == PropOutcome.Passed { cases_run: 200 }
+
+    let pass_i: PropOutcome<i64> = check_i64(cfg, -500i64, 500i64, { x => x >= -500i64 && x <= 500i64 })?
+    assert pass_i.is_passed()
+    assert check_i64(cfg, 5i64, 5i64, { x => x == 5i64 })?.is_passed()
+
+    let pass_b: PropOutcome<Vec<u8>> = check_bytes(cfg, 2, 12, { bs => bs.len() >= 2 && bs.len() <= 12 })?
+    assert pass_b.is_passed()
+
+    let pass_v: PropOutcome<Vec<u64>> = check_vec_u64(cfg, 1, 6, 10, 20, { xs => xs.len() >= 1 })?
+    assert pass_v.is_passed()
+
+    // Failing u64 property shrinks to exact threshold 42, deterministically
+    let f1: PropOutcome<u64> = check_u64(cfg, 0, 1_000_000, { x => x < 42 })?
+    let f2: PropOutcome<u64> = check_u64(cfg, 0, 1_000_000, { x => x < 42 })?
+    assert f1 == f2
+    assert f1.is_failed() && !f1.is_passed()
+    match f1 {
+        .Passed { .. } => assert false
+        .Failed { seed, minimal, original, .. } => {
+            assert seed == 777
+            assert original >= 42
+            assert minimal == 42
+        }
+    }
+
+    // Failing i64 property shrinks toward 0 to exact threshold -25
+    let fi: PropOutcome<i64> = check_i64(cfg, -10_000i64, 10_000i64, { x => x > -25i64 })?
+    match fi {
+        .Passed { .. } => assert false
+        .Failed { minimal, .. } => assert minimal == -25i64
+    }
+
+    // Failing bytes property respects min_len == 3 while shrinking
+    let fb: PropOutcome<Vec<u8>> = check_bytes(cfg, 3, 20, { bs =>
+        let has_hi: bool = false
+        for i in 0..bs.len() {
+            if bs[i] >= 200u8 { has_hi = true }
+        }
+        !has_hi
+    })?
+    match fb {
+        .Passed { .. } => assert false
+        .Failed { minimal, .. } => {
+            assert minimal.len() == 3
+            let hi_cnt: u64 = 0
+            for b in minimal {
+                if b == 200u8 { hi_cnt += 1 }
+            }
+            assert hi_cnt == 1
+        }
+    }
+
+    // Failing vec_u64 property shrinks elements toward lo = 10 and length to min_len = 2
+    let fv: PropOutcome<Vec<u64>> = check_vec_u64(cfg, 2, 16, 10, 500, { xs =>
+        let has_big: bool = false
+        for i in 0..xs.len() {
+            if xs[i] >= 100 { has_big = true }
+        }
+        !has_big
+    })?
+    match fv {
+        .Passed { .. } => assert false
+        .Failed { minimal, .. } => {
+            assert minimal.len() == 2
+            let sum: u64 = minimal[0] + minimal[1]
+            assert sum == 110
+        }
+    }
+}
+
+priv fn ref_fee_bps(amount: u64) -> u64 {
+    (amount * 25) / 10_000
+}
+
+priv fn buggy_fee_bps(amount: u64) -> u64 {
+    // Deliberate off-by-one bug for amounts >= 10_000
+    let base: u64 = (amount * 25) / 10_000
+    if amount >= 10_000 { base + 1 } else { base }
+}
+
+test "check_differential detects deliberate divergence and shrinks to exact boundary 10_000" {
+    let cfg: PropConfig = PropConfig { seed: 909, cases: 200, max_shrink_steps: 200 }
+
+    // Equivalent implementations pass
+    let ok_res: PropOutcome<u64> = check_differential(
+        cfg,
+        0,
+        1_000_000,
+        { x => ref_fee_bps(x) },
+        { x => (x * 25) / 10_000 },
+    )?
+    assert ok_res.is_passed()
+
+    // Diverging implementation shrinks to exact threshold 10_000
+    let bad_res: PropOutcome<u64> = check_differential(
+        cfg,
+        0,
+        1_000_000,
+        { x => ref_fee_bps(x) },
+        { x => buggy_fee_bps(x) },
+    )?
+    match bad_res {
+        .Passed { .. } => assert false
+        .Failed { minimal, original, shrink_stats, .. } => {
+            assert original >= 10_000
+            assert minimal == 10_000
+            assert ref_fee_bps(minimal) != buggy_fee_bps(minimal)
+            assert ref_fee_bps(minimal - 1) == buggy_fee_bps(minimal - 1)
+            assert shrink_stats.steps_tried <= 30
+        }
+    }
+}
+
+// =============================================================================
+// 6. Stateful Command-Sequence Model Checking (Buggy Bank Account & KV Store)
+// =============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum BankCmd {
+    Deposit(u64)
+    Withdraw(u64)
+    Freeze
+    Unfreeze
+    ApplyInterest
+}
+
+/// Runs a BankCmd sequence against both a clean reference oracle and a SUT.
+/// When `inject_bug` is true, the SUT contains a subtle 3-op state bug:
+/// `Deposit(>= 100)` -> `Freeze` -> `ApplyInterest` erroneously credits interest while frozen!
+priv fn eval_bank_sequence(cmds: [BankCmd], inject_bug: bool) -> Option<str> {
+    let ref_bal: u64 = 0
+    let ref_frozen: bool = false
+    let sut_bal: u64 = 0
+    let sut_frozen: bool = false
+
+    for i in 0..cmds.len() {
+        match cmds[i] {
+            .Deposit(amt) => {
+                if !ref_frozen { ref_bal += amt }
+                if !sut_frozen { sut_bal += amt }
+            }
+            .Withdraw(amt) => {
+                if !ref_frozen && ref_bal >= amt { ref_bal -= amt }
+                if !sut_frozen && sut_bal >= amt { sut_bal -= amt }
+            }
+            .Freeze => {
+                ref_frozen = true
+                sut_frozen = true
+            }
+            .Unfreeze => {
+                ref_frozen = false
+                sut_frozen = false
+            }
+            .ApplyInterest => {
+                // Oracle: frozen accounts must NOT accrue interest
+                if !ref_frozen {
+                    ref_bal += ref_bal / 10
+                }
+                // Buggy SUT forgets the `!sut_frozen` guard!
+                if inject_bug {
+                    sut_bal += sut_bal / 10
+                } else if !sut_frozen {
+                    sut_bal += sut_bal / 10
+                }
+            }
+        }
+        if sut_bal != ref_bal || sut_frozen != ref_frozen {
+            return .Some("balance divergence: sut=$sut_bal ref=$ref_bal")
+        }
+    }
+    .None
+}
+
+priv fn gen_bank_cmd(mut rng: Prng, _step: u64) -> BankCmd {
+    let weights: [u32; 5] = [30u32, 25u32, 15u32, 15u32, 15u32]
+    let tag: u64 = match try gen_weighted_index(mut rng, weights) {
+        .Ok(i) => i
+        .Err(_) => 0
+    }
+    let amt: u64 = match try gen_u64_range(mut rng, 10, 500) {
+        .Ok(v) => v
+        .Err(_) => 10
+    }
+    match tag {
+        0 => BankCmd.Deposit(amt)
+        1 => BankCmd.Withdraw(amt)
+        2 => BankCmd.Freeze
+        3 => BankCmd.Unfreeze
+        _ => BankCmd.ApplyInterest
+    }
+}
+
+test "check_stateful: shrinks 50-op buggy bank sequence to exact minimal 3-op reproducer" {
+    let bad_cfg: PropConfig = PropConfig { seed: 1, cases: 0, max_shrink_steps: 100 }
+    assert (try check_stateful(
+        bad_cfg,
+        10,
+        20,
+        { mut rng, step => gen_bank_cmd(mut rng, step) },
+        { cmds => eval_bank_sequence(cmds, false) },
+    )) == Result.Err(Error.ZeroBudget)
+
+    let cfg: PropConfig = PropConfig { seed: 1337, cases: 80, max_shrink_steps: 600 }
+    assert (try check_stateful(
+        cfg,
+        50,
+        40,
+        { mut rng, step => gen_bank_cmd(mut rng, step) },
+        { cmds => eval_bank_sequence(cmds, false) },
+    )) == Result.Err(Error.InvalidRange)
+
+    // Clean SUT passes all 80 cases (each 40..=60 ops)
+    let clean: StatefulOutcome<BankCmd> = check_stateful(
+        cfg,
+        40,
+        60,
+        { mut rng, step => gen_bank_cmd(mut rng, step) },
+        { cmds => eval_bank_sequence(cmds, false) },
+    )?
+    assert clean.is_passed() && !clean.is_failed()
+    match clean {
+        .Passed { cases_run, total_ops } => {
+            assert cases_run == 80
+            assert total_ops >= 3_200
+        }
+        .Failed { .. } => assert false
+    }
+
+    // Buggy SUT fails on a 50-op sequence and ddmin shrinks it down to the EXACT 3-op reproducer:
+    // [Deposit(>=10), Freeze, ApplyInterest]!
+    let buggy: StatefulOutcome<BankCmd> = check_stateful(
+        cfg,
+        50,
+        50,
+        { mut rng, step => gen_bank_cmd(mut rng, step) },
+        { cmds => eval_bank_sequence(cmds, true) },
+    )?
+    assert buggy.is_failed() && !buggy.is_passed()
+    match buggy {
+        .Passed { .. } => assert false
+        .Failed { seed, original_len, minimal_len, minimal, failure_reason, shrink_stats, .. } => {
+            assert seed == 1337
+            assert original_len == 50
+            assert minimal_len == 3
+            assert minimal[0] is .Deposit(_)
+            assert minimal[1] == BankCmd.Freeze
+            assert minimal[2] == BankCmd.ApplyInterest
+            assert failure_reason.starts_with("balance divergence:")
+            assert shrink_stats.original_size == 50
+            assert shrink_stats.minimal_size == 3
+            assert eval_bank_sequence(minimal.view_of(), true).is_some()
+
+            // Verify strict 1-minimality: dropping ANY single op makes the trace pass!
+            for skip in 0..minimal.len() {
+                let reduced: Vec<BankCmd> = []
+                for j in 0..minimal.len() {
+                    if j != skip {
+                        reduced.push(minimal[j])
+                    }
+                }
+                assert eval_bank_sequence(reduced.view_of(), true).is_none()
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum KvCmd {
+    Put { key: u64, val: u64 }
+    Delete(u64)
+    Get(u64)
+}
+
+/// Evaluates a KV command sequence against a clean `Map<u64, u64>` oracle and a buggy SUT that
+/// leaves a stale tombstone after `Delete(k)` blocking a subsequent `Put(k, v)` on the same key.
+priv fn eval_buggy_kv(cmds: [KvCmd]) -> Option<str> {
+    let ref_map: Map<u64, u64> = Map.new()
+    let sut_map: Map<u64, u64> = Map.new()
+    let tombstones: Set<u64> = Set.new()
+
+    for i in 0..cmds.len() {
+        match cmds[i] {
+            .Put { key, val } => {
+                ref_map.insert(key, val)
+                // Deliberate bug: forgets to clear tombstone on re-insert!
+                if !tombstones.contains(key) {
+                    sut_map.insert(key, val)
+                }
+            }
+            .Delete(key) => {
+                let _ = ref_map.remove(key)
+                if sut_map.remove(key).is_some() {
+                    let _ = tombstones.insert(key)
+                }
+            }
+            .Get(key) => {
+                let expected: Option<u64> = ref_map.lookup(key)
+                let actual: Option<u64> = sut_map.lookup(key)
+                if actual != expected {
+                    return .Some("kv divergence on key $key")
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn gen_kv_cmd(mut rng: Prng, _step: u64) -> KvCmd {
+    let key: u64 = match try gen_u64_range(mut rng, 0, 3) {
+        .Ok(k) => k
+        .Err(_) => 0
+    }
+    let op: u64 = match try gen_u64_range(mut rng, 0, 2) {
+        .Ok(o) => o
+        .Err(_) => 0
+    }
+    match op {
+        0 => KvCmd.Put { key, val: key + 10 }
+        1 => KvCmd.Delete(key)
+        _ => KvCmd.Get(key)
+    }
+}
+
+test "run_stateful_model: shrinks 50-op buggy KV trace to exact 4-op tombstone reproducer" {
+    let cfg: PropConfig = PropConfig { seed: 2026, cases: 50, max_shrink_steps: 600 }
+    let out: StatefulOutcome<KvCmd> = run_stateful_model(
+        cfg,
+        50,
+        50,
+        { mut rng, step => gen_kv_cmd(mut rng, step) },
+        { cmds => eval_buggy_kv(cmds) },
+    )?
+    match out {
+        .Passed { .. } => assert false
+        .Failed { original_len, minimal_len, minimal, failure_reason, .. } => {
+            assert original_len == 50
+            // Exact minimal sequence: Put(k) -> Delete(k) -> Put(k) -> Get(k)
+            assert minimal_len == 4
+            assert minimal[0] is .Put { .. }
+            assert minimal[1] is .Delete(_)
+            assert minimal[2] is .Put { .. }
+            assert minimal[3] is .Get(_)
+            assert failure_reason.starts_with("kv divergence on key ")
+            assert eval_buggy_kv(minimal.view_of()).is_some()
+        }
+    }
+}
+
+// =============================================================================
+// 7. Seeded std.Tape Fuzz Test (blood test --fuzz 5s)
+// =============================================================================
+
+test "seeded fuzz: Prng.from_tape + generators + shrinkers preserve all invariants" (seed: u64, mut t: std.Tape) {
+    let rng: Prng = Prng.from_tape(mut t)
+    let replay_rng: Prng = Prng.from_seed(rng.state())
+
+    // Verify Prng replay parity from captured state
+    let a0: u64 = rng.next_u64()
+    let b0: u64 = replay_rng.next_u64()
+    assert a0 == b0
+
+    // Fuzz gen_u64_range & shrink_u64 invariants
+    let lo: u64 = t.pick(500)
+    let span: u64 = t.pick(5_000)
+    let hi: u64 = lo + span
+    let v: u64 = gen_u64_edge_biased(mut rng, lo, hi)?
+    assert v >= lo && v <= hi
+
+    let threshold: u64 = lo + t.pick(span + 1)
+    let init_fail: u64 = hi
+    if init_fail >= threshold {
+        let budget: u64 = t.pick(40)
+        let res: ShrinkResult<u64> = shrink_u64(init_fail, lo, budget, { x => x >= threshold })?
+        assert res.minimal >= threshold && res.minimal <= init_fail
+        assert res.stats.steps_tried <= budget
+        assert res.stats.minimal_size <= res.stats.original_size
+        if budget >= 20 {
+            assert res.minimal == threshold
+        }
+    }
+
+    // Fuzz gen_i64_range & shrink_i64 invariants
+    let ilo: i64 = t.int_span(-10_000i64, 0i64)
+    let ihi: i64 = t.int_span(0i64, 10_000i64)
+    let iv: i64 = gen_i64_edge_biased(mut rng, ilo, ihi)?
+    assert iv >= ilo && iv <= ihi
+    let ithresh: i64 = t.int_span(ilo, 0i64)
+    let ires: ShrinkResult<i64> = shrink_i64(ilo, 0i64, 30, { x => x <= ithresh })?
+    assert ires.minimal == ithresh
+
+    // Fuzz ddmin shrink_seq_indices invariants
+    let seq_len: u64 = t.pick(24) + 2
+    let k1: u64 = t.pick(seq_len)
+    let k2: u64 = t.pick(seq_len)
+    let sres: ShrinkResult<Vec<u64>> = shrink_seq_indices(seq_len, 250, { idxs =>
+        slice_contains_u64(idxs, k1) && slice_contains_u64(idxs, k2)
+    })?
+    assert sres.minimal.contains(k1) && sres.minimal.contains(k2)
+    let expected_min: u64 = if k1 == k2 { 1 } else { 2 }
+    assert sres.minimal.len() == expected_min
+    assert sres.stats.minimal_size == expected_min
+    assert sres.stats.steps_tried <= 250
+
+    // Fuzz stateful runner determinism on random seeds
+    let prop_seed: u64 = rng.next_u64()
+    let scfg: PropConfig = PropConfig { seed: prop_seed, cases: 4, max_shrink_steps: 250 }
+    let out1: StatefulOutcome<BankCmd> = check_stateful(
+        scfg,
+        12,
+        24,
+        { mut r, step => gen_bank_cmd(mut r, step) },
+        { cmds => eval_bank_sequence(cmds, true) },
+    )?
+    let out2: StatefulOutcome<BankCmd> = check_stateful(
+        scfg,
+        12,
+        24,
+        { mut r, step => gen_bank_cmd(mut r, step) },
+        { cmds => eval_bank_sequence(cmds, true) },
+    )?
+    assert out1 == out2
+    if out1 is .Failed { minimal, minimal_len, original_len, .. } {
+        assert minimal_len <= original_len
+        assert minimal_len == 3
+        assert eval_bank_sequence(minimal.view_of(), true).is_some()
+    }
+
+    assert seed < std.u64.MAX
+}

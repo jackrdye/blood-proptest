@@ -1,0 +1,432 @@
+namespace blood_proptest
+
+/// Configuration controlling deterministic shrinking search budgets.
+@derive(Copy, Eq, Show)
+pub struct ShrinkConfig {
+    pub max_steps: u64
+}
+
+/// Telemetry reported after shrinking a failing counterexample.
+@derive(Copy, Eq, Show)
+pub struct ShrinkStats {
+    pub steps_tried: u64
+    pub improvements: u64
+    pub original_size: u64
+    pub minimal_size: u64
+}
+
+/// Result of a deterministic shrinking run containing the minimal failing candidate and stats.
+@derive(Copy, Eq, Show)
+pub struct ShrinkResult<T> {
+    pub minimal: T
+    pub stats: ShrinkStats
+}
+
+priv fn u64_abs_diff(a: u64, b: u64) -> u64 {
+    std.num.max(a, b) - std.num.min(a, b)
+}
+
+/// Deterministically shrinks a failing `u64` value toward `target` using O(log N) binary search
+/// bounded by `max_steps`.
+///
+/// - Fails with `Error.InitialInputPassed` if `fails_pred(initial)` is `false`.
+/// - Guarantees `fails_pred(result.minimal)` is `true`.
+/// - Guarantees `result.stats.steps_tried <= max_steps`.
+pub fn shrink_u64(
+    initial: u64,
+    target: u64,
+    max_steps: u64,
+    fails_pred: u64 -> bool,
+) -> ShrinkResult<u64> fails { Error } {
+    if !fails_pred(initial) {
+        fail Error.InitialInputPassed
+    }
+    let orig_dist: u64 = u64_abs_diff(initial, target)
+    let best: u64 = initial
+    let steps_tried: u64 = 0
+    let improvements: u64 = 0
+
+    if best == target || max_steps == 0 {
+        return ShrinkResult {
+            minimal: best,
+            stats: ShrinkStats {
+                steps_tried,
+                improvements,
+                original_size: orig_dist,
+                minimal_size: orig_dist,
+            },
+        }
+    }
+
+    // Try target directly first.
+    steps_tried += 1
+    if fails_pred(target) {
+        return ShrinkResult {
+            minimal: target,
+            stats: ShrinkStats {
+                steps_tried,
+                improvements: 1,
+                original_size: orig_dist,
+                minimal_size: 0,
+            },
+        }
+    }
+
+    let low_ok: u64 = target
+    while steps_tried < max_steps && u64_abs_diff(best, low_ok) > 1 {
+        let dist: u64 = u64_abs_diff(best, low_ok)
+        let mid: u64 = std.num.min(best, low_ok) + dist / 2
+        steps_tried += 1
+        if fails_pred(mid) {
+            best = mid
+            improvements += 1
+        } else {
+            low_ok = mid
+        }
+    }
+
+    ShrinkResult {
+        minimal: best,
+        stats: ShrinkStats {
+            steps_tried,
+            improvements,
+            original_size: orig_dist,
+            minimal_size: u64_abs_diff(best, target),
+        },
+    }
+}
+
+/// Deterministically shrinks a failing `i64` value toward `target` using O(log N) binary search
+/// across the full `i64.MIN..=i64.MAX` domain without integer overflow.
+///
+/// - Fails with `Error.InitialInputPassed` if `fails_pred(initial)` is `false`.
+/// - Guarantees `fails_pred(result.minimal)` is `true`.
+pub fn shrink_i64(
+    initial: i64,
+    target: i64,
+    max_steps: u64,
+    fails_pred: i64 -> bool,
+) -> ShrinkResult<i64> fails { Error } {
+    let init_u: u64 = i64_to_ordered_u64(initial)
+    let target_u: u64 = i64_to_ordered_u64(target)
+    let res: ShrinkResult<u64> = shrink_u64(init_u, target_u, max_steps, { u =>
+        fails_pred(ordered_u64_to_i64(u))
+    })?
+    ShrinkResult {
+        minimal: ordered_u64_to_i64(res.minimal),
+        stats: res.stats,
+    }
+}
+
+priv fn slice_u64_range(src: [u64], start: u64, end: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(end - start)
+    for i in start..end {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn complement_u64_range(src: [u64], start: u64, end: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len() - (end - start))
+    for i in 0..start {
+        out.push(src[i])
+    }
+    for i in end..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Shrinks an index sequence `[0, 1, ..., len - 1]` using Zeller's Delta Debugging (`ddmin`)
+/// algorithm with single-element 1-minimality.
+///
+/// - Fails with `Error.InitialInputPassed` if `fails_pred([0, ..., len - 1])` is `false`.
+/// - Guarantees `fails_pred(result.minimal)` is `true`.
+/// - Strictly deterministic and bounded by `max_steps`.
+pub fn shrink_seq_indices(
+    len: u64,
+    max_steps: u64,
+    fails_pred: [u64] -> bool,
+) -> ShrinkResult<Vec<u64>> fails { Error } {
+    let best: Vec<u64> = Vec.with_capacity(len)
+    for i in 0..len {
+        best.push(i)
+    }
+    if !fails_pred(best.view_of()) {
+        fail Error.InitialInputPassed
+    }
+
+    let steps_tried: u64 = 0
+    let improvements: u64 = 0
+
+    if len == 0 || max_steps == 0 {
+        return ShrinkResult {
+            minimal: best,
+            stats: ShrinkStats {
+                steps_tried,
+                improvements,
+                original_size: len,
+                minimal_size: len,
+            },
+        }
+    }
+
+    // Try the empty subsequence first.
+    let empty: Vec<u64> = []
+    steps_tried += 1
+    if fails_pred(empty.view_of()) {
+        return ShrinkResult {
+            minimal: empty,
+            stats: ShrinkStats {
+                steps_tried,
+                improvements: 1,
+                original_size: len,
+                minimal_size: 0,
+            },
+        }
+    }
+
+    let n: u64 = 2
+    while best.len() >= 2 {
+        if steps_tried == max_steps {
+            break
+        }
+        let cur_len: u64 = best.len()
+        let base: u64 = cur_len / n
+        let rem: u64 = cur_len % n
+        let reduced: bool = false
+
+        // Phase A: test each individual chunk.
+        for k in 0..n {
+            if steps_tried == max_steps {
+                break
+            }
+            let start: u64 = k * base + std.num.min(k, rem)
+            let chunk_len: u64 = base + (if k < rem { 1 } else { 0 })
+            let end: u64 = start + chunk_len
+            let chunk: Vec<u64> = slice_u64_range(best.view_of(), start, end)
+            steps_tried += 1
+            if fails_pred(chunk.view_of()) {
+                best = chunk
+                improvements += 1
+                n = 2
+                reduced = true
+                break
+            }
+        }
+
+        if reduced {
+            continue
+        }
+
+        // Phase B: test complements (skip when n == 2 since complements equal Phase A chunks).
+        if n > 2 {
+            for k in 0..n {
+                if steps_tried == max_steps {
+                    break
+                }
+                let start: u64 = k * base + std.num.min(k, rem)
+                let chunk_len: u64 = base + (if k < rem { 1 } else { 0 })
+                let end: u64 = start + chunk_len
+                let comp: Vec<u64> = complement_u64_range(best.view_of(), start, end)
+                steps_tried += 1
+                if fails_pred(comp.view_of()) {
+                    best = comp
+                    improvements += 1
+                    n = std.num.max(n - 1, 2)
+                    reduced = true
+                    break
+                }
+            }
+        }
+
+        if !reduced {
+            if n >= best.len() {
+                break
+            }
+            n = std.num.min(n * 2, best.len())
+        }
+    }
+
+    let final_len: u64 = best.len()
+    ShrinkResult {
+        minimal: best,
+        stats: ShrinkStats {
+            steps_tried,
+            improvements,
+            original_size: len,
+            minimal_size: final_len,
+        },
+    }
+}
+
+priv fn gather_items<C: std.Clone>(src: [C], idxs: [u64]) -> Vec<C> {
+    let out: Vec<C> = Vec.with_capacity(idxs.len())
+    for i in 0..idxs.len() {
+        out.push(src[idxs[i]].clone())
+    }
+    out
+}
+
+/// Deterministically shrinks a generic command or input sequence `Vec<C>` using Zeller's `ddmin`
+/// delta debugging down to a 1-minimal failing subsequence.
+///
+/// - Fails with `Error.InitialInputPassed` if `fails_pred(initial)` is `false`.
+/// - Guarantees `fails_pred(result.minimal)` is `true`.
+pub fn shrink_commands<C: std.Clone>(
+    initial: Vec<C>,
+    max_steps: u64,
+    fails_pred: [C] -> bool,
+) -> ShrinkResult<Vec<C>> fails { Error } {
+    let res: ShrinkResult<Vec<u64>> = shrink_seq_indices(initial.len(), max_steps, { idxs =>
+        let sub: Vec<C> = gather_items(initial.view_of(), idxs)
+        fails_pred(sub.view_of())
+    })?
+    let minimal: Vec<C> = gather_items(initial.view_of(), res.minimal.view_of())
+    ShrinkResult {
+        minimal,
+        stats: res.stats,
+    }
+}
+
+/// Deterministically shrinks a `Vec<u64>` by first applying `ddmin` sequence reduction and then
+/// binary-shrinking each surviving element toward `target_elem` within the remaining `max_steps`
+/// budget.
+pub fn shrink_vec_u64_toward(
+    initial: Vec<u64>,
+    target_elem: u64,
+    max_steps: u64,
+    fails_pred: [u64] -> bool,
+) -> ShrinkResult<Vec<u64>> fails { Error } {
+    let seq_res: ShrinkResult<Vec<u64>> = shrink_commands(initial, max_steps, fails_pred)?
+    let best: Vec<u64> = seq_res.minimal
+    let steps_tried: u64 = seq_res.stats.steps_tried
+    let improvements: u64 = seq_res.stats.improvements
+    let orig_size: u64 = seq_res.stats.original_size
+
+    let pos: u64 = 0
+    while pos < best.len() {
+        let rem_budget: u64 = max_steps - steps_tried
+        if rem_budget == 0 {
+            break
+        }
+        let cur_val: u64 = best[pos]
+        if cur_val != target_elem {
+            let elem_res: ShrinkResult<u64> = shrink_u64(cur_val, target_elem, rem_budget, { cand =>
+                let probe: Vec<u64> = best.clone()
+                probe[pos] = cand
+                fails_pred(probe.view_of())
+            })?
+            steps_tried += elem_res.stats.steps_tried
+            improvements += elem_res.stats.improvements
+            best[pos] = elem_res.minimal
+        }
+        pos += 1
+    }
+
+    let final_len: u64 = best.len()
+    ShrinkResult {
+        minimal: best,
+        stats: ShrinkStats {
+            steps_tried,
+            improvements,
+            original_size: orig_size,
+            minimal_size: final_len,
+        },
+    }
+}
+
+/// Deterministically shrinks a `Vec<u64>` via `ddmin` subsequence deletion followed by per-element
+/// binary shrinking toward `0`.
+pub fn shrink_vec_u64(
+    initial: Vec<u64>,
+    max_steps: u64,
+    fails_pred: [u64] -> bool,
+) -> ShrinkResult<Vec<u64>> fails { Error } {
+    shrink_vec_u64_toward(initial, 0, max_steps, fails_pred)?
+}
+
+/// Deterministically shrinks a `Vec<u8>` via `ddmin` chunk/element deletion followed by per-byte
+/// binary shrinking toward `target_byte`.
+priv fn shrink_bytes_toward(
+    initial: Vec<u8>,
+    target_byte: u8,
+    max_steps: u64,
+    fails_pred: [u8] -> bool,
+) -> ShrinkResult<Vec<u8>> fails { Error } {
+    let seq_res: ShrinkResult<Vec<u8>> = shrink_commands(initial, max_steps, fails_pred)?
+    let best: Vec<u8> = seq_res.minimal
+    let steps_tried: u64 = seq_res.stats.steps_tried
+    let improvements: u64 = seq_res.stats.improvements
+    let orig_size: u64 = seq_res.stats.original_size
+
+    let pos: u64 = 0
+    while pos < best.len() {
+        let rem_budget: u64 = max_steps - steps_tried
+        if rem_budget == 0 {
+            break
+        }
+        let cur_val: u8 = best[pos]
+        if cur_val != target_byte {
+            let byte_res: ShrinkResult<u64> = shrink_u64(
+                cur_val.to_u64(),
+                target_byte.to_u64(),
+                rem_budget,
+                { cand =>
+                    let probe: Vec<u8> = best.clone()
+                    probe[pos] = cand.to_u8()
+                    fails_pred(probe.view_of())
+                },
+            )?
+            steps_tried += byte_res.stats.steps_tried
+            improvements += byte_res.stats.improvements
+            best[pos] = byte_res.minimal.to_u8()
+        }
+        pos += 1
+    }
+
+    let final_len: u64 = best.len()
+    ShrinkResult {
+        minimal: best,
+        stats: ShrinkStats {
+            steps_tried,
+            improvements,
+            original_size: orig_size,
+            minimal_size: final_len,
+        },
+    }
+}
+
+/// Deterministically shrinks a byte vector via `ddmin` chunk/single-byte deletion followed by
+/// per-byte binary shrinking toward `0u8`.
+pub fn shrink_bytes(
+    initial: Vec<u8>,
+    max_steps: u64,
+    fails_pred: [u8] -> bool,
+) -> ShrinkResult<Vec<u8>> fails { Error } {
+    shrink_bytes_toward(initial, 0u8, max_steps, fails_pred)?
+}
+
+/// Deterministically shrinks a printable ASCII string via `ddmin` deletion followed by per-byte
+/// binary shrinking toward `'a'` (`97u8`), preserving valid UTF-8 at every candidate step.
+pub fn shrink_ascii_str(
+    initial: str,
+    max_steps: u64,
+    fails_pred: str -> bool,
+) -> ShrinkResult<str> fails { Error } {
+    let raw: Vec<u8> = std.bytes.of_str(initial)
+    let res: ShrinkResult<Vec<u8>> = shrink_bytes_toward(raw, 97u8, max_steps, { bs =>
+        match try std.text.from_utf8_slice(bs) {
+            .Ok(s) => fails_pred(s)
+            .Err(_) => false
+        }
+    })?
+    let minimal_str: str = match try std.text.from_utf8(res.minimal) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    ShrinkResult {
+        minimal: minimal_str,
+        stats: res.stats,
+    }
+}
