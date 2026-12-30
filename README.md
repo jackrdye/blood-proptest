@@ -2,7 +2,7 @@
 
 **A pure, deterministic, zero-capability (`caps: []`), zero-float Property-Based Testing, Zeller `ddmin` Shrinking, and Stateful Model-Checking library for [Blood](https://github.com/anomalyco/blood), complementing `blood test --fuzz`.**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for security-critical or cryptographic randomness.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended for security-critical or cryptographic randomness.
 
 Declares **`caps: []`** in `package.blood` with zero production `needs { ... }` host services — giving Blood developers composable edge-biased generators, O(log N) scalar binary shrinking, Zeller delta-debugging (`ddmin`) sequence shrinking, differential oracle testing, and QuickCheck/PropTest-style stateful command-sequence model checking that also bridges `blood test --fuzz` via `Prng.from_tape(mut t)`.
 
@@ -82,7 +82,7 @@ blood pkg add github:jackrdye/blood-proptest@v0.1.0 --name blood_proptest
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · bit-exact SplitMix64 · zero IEEE-754 floats |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · **17/17** VM & `-O3` · `--guard=underflow` · `--asan` |
